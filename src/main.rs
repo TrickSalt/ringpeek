@@ -48,7 +48,7 @@ impl TelemetryStats {
         }
     }
 
-    fn report(&self, xruns: u64, elapsed: Duration) {
+    fn report(&self, xruns: u64, elapsed: Duration, realtime: bool) {
         if self.total_samples == 0 {
             println!("No audio samples processed.");
             return;
@@ -65,6 +65,7 @@ impl TelemetryStats {
         let crest_db = peak_dbfs - rms_dbfs;
 
         println!("\n=== ringpeek DSP Telemetry Summary ===");
+        println!("Timing Mode      : {}", if realtime { "Real-Time Paced (Drop-on-Full)" } else { "Lossless Batch (Bounded Spin)" });
         println!("Frames processed : {} ({} samples @ quantum={})", self.frames_processed, self.total_samples, QUANTUM);
         println!("Elapsed wall time: {:.2?}", elapsed);
         println!("RMS Level        : {:>7.2} dBFS ({:.6} linear)", rms_dbfs, rms);
@@ -116,7 +117,6 @@ fn load_wav_mono(path: &str) -> Result<(u32, Vec<f32>), String> {
             reader.read_exact(&mut raw_data).map_err(|e| format!("Corrupt data chunk: {e}"))?;
             break;
         } else {
-            // Skip non-essential RIFF chunks (LIST, JUNK, bext, etc.), honoring 2-byte word alignment.
             let skip = chunk_size + (chunk_size & 1);
             let mut discard = vec![0u8; skip];
             let _ = reader.read_exact(&mut discard);
@@ -160,17 +160,19 @@ fn generate_synth_signal(sample_rate: u32, seconds: f32) -> Vec<f32> {
     (0..total)
         .map(|n| {
             let t = n as f32 / sample_rate as f32;
-            // Fundamental A4 (440 Hz) + octave harmonic (880 Hz) scaled to -6 dBFS headroom.
             0.35 * (TAU * 440.0 * t).sin() + 0.15 * (TAU * 880.0 * t).sin()
         })
         .collect()
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let (sample_rate, mono_samples, label) = if args.len() > 1 && args[1] != "--synth" {
-        match load_wav_mono(&args[1]) {
-            Ok((sr, data)) => (sr, data, format!("WAV file: {}", args[1])),
+    let args: Vec<String> = env::args().skip(1).collect();
+    let realtime = args.iter().any(|a| a == "--realtime");
+    let wav_arg = args.iter().find(|a| !a.starts_with("--"));
+
+    let (sample_rate, mono_samples, label) = if let Some(path) = wav_arg {
+        match load_wav_mono(path) {
+            Ok((sr, data)) => (sr, data, format!("WAV file: {path}")),
             Err(err) => {
                 eprintln!("ringpeek error: {err}");
                 process::exit(1);
@@ -184,25 +186,42 @@ fn main() {
 
     let ring = SpscRingBuffer::<AudioFrame, RING_FRAMES>::new();
     let done = AtomicBool::new(false);
+    let quantum_period = Duration::from_secs_f64(QUANTUM as f64 / sample_rate as f64);
     let start = Instant::now();
 
     let (xruns, stats) = thread::scope(|scope| {
-        // Producer thread: simulates deterministic real-time audio quantum delivery.
         let producer = scope.spawn(|| {
             let mut dropped = 0u64;
+            let mut next_deadline = Instant::now();
             for (seq, chunk) in mono_samples.chunks_exact(QUANTUM).enumerate() {
+                if realtime {
+                    next_deadline += quantum_period;
+                    let now = Instant::now();
+                    if next_deadline > now {
+                        thread::sleep(next_deadline - now);
+                    }
+                }
                 let mut samples = [0.0f32; QUANTUM];
                 samples.copy_from_slice(chunk);
-                let frame = AudioFrame { seq: seq as u64, samples };
-                if ring.try_push(frame).is_err() {
-                    dropped += 1;
+                let mut frame = AudioFrame { seq: seq as u64, samples };
+
+                if realtime {
+                    // Hard real-time contract: never block the audio callback; count XRun on full ring.
+                    if ring.try_push(frame).is_err() {
+                        dropped += 1;
+                    }
+                } else {
+                    // Lossless batch contract: spin-yield until consumer frees a slot.
+                    while let Err(returned) = ring.try_push(frame) {
+                        frame = returned;
+                        std::hint::spin_loop();
+                    }
                 }
             }
             done.store(true, Ordering::Release);
             dropped
         });
 
-        // Consumer thread: drains the lock-free SPSC ring and computes DSP telemetry.
         let consumer = scope.spawn(|| {
             let mut telemetry = TelemetryStats::default();
             loop {
@@ -210,7 +229,6 @@ fn main() {
                     let _ = frame.seq;
                     telemetry.ingest(&frame);
                 } else if done.load(Ordering::Acquire) {
-                    // Drain any final frames published right before `done` transitioned to true.
                     while let Some(frame) = ring.try_pop() {
                         telemetry.ingest(&frame);
                     }
@@ -225,5 +243,5 @@ fn main() {
         (producer.join().unwrap(), consumer.join().unwrap())
     });
 
-    stats.report(xruns, start.elapsed());
+    stats.report(xruns, start.elapsed(), realtime);
 }
