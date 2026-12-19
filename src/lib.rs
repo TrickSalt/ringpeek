@@ -158,3 +158,79 @@ mod tests {
         assert!(rb.is_empty());
     }
 }
+
+// ============================================================================
+// C23 / C++23 FFI Export Layer (System V AMD64 ABI)
+// ============================================================================
+
+/// Opaque C-ABI handle wrapping a fixed 1024-sample `f32` lock-free SPSC ring buffer.
+pub struct RingPeekF32_1024 {
+    inner: SpscRingBuffer<f32, 1024>,
+}
+
+/// Allocates and initializes a 1024-sample `f32` lock-free SPSC ring buffer on the heap.
+/// Caller owns the returned pointer and must free it with `ringpeek_f32_1024_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ringpeek_f32_1024_new() -> *mut RingPeekF32_1024 {
+    Box::into_raw(Box::new(RingPeekF32_1024 {
+        inner: SpscRingBuffer::new(),
+    }))
+}
+
+/// Destroys a ring buffer previously created by `ringpeek_f32_1024_new`.
+///
+/// # Safety
+/// `ptr` must be either null or a valid pointer returned by `ringpeek_f32_1024_new`
+/// that has not yet been freed, and no threads may be concurrently accessing it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ringpeek_f32_1024_free(ptr: *mut RingPeekF32_1024) {
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+/// Pushes a single `f32` sample into the ring buffer (Single-Producer only).
+/// Returns `true` on success, or `false` if the ring is full or `ptr` is null.
+///
+/// # Safety
+/// `ptr` must be a valid non-null pointer to `RingPeekF32_1024`, called from at most one producer thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ringpeek_f32_1024_push(ptr: *const RingPeekF32_1024, sample: f32) -> bool {
+    let Some(ring) = (unsafe { ptr.as_ref() }) else {
+        return false;
+    };
+    ring.inner.try_push(sample).is_ok()
+}
+
+/// Pops a single `f32` sample from the ring buffer into `*out_sample` (Single-Consumer only).
+/// Returns `true` if a sample was popped, or `false` if the ring is empty or pointers are null.
+///
+/// # Safety
+/// `ptr` and `out_sample` must be valid, aligned, non-null pointers, called from at most one consumer thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ringpeek_f32_1024_pop(ptr: *const RingPeekF32_1024, out_sample: *mut f32) -> bool {
+    let (Some(ring), Some(out)) = (unsafe { ptr.as_ref() }, unsafe { out_sample.as_mut() }) else {
+        return false;
+    };
+    match ring.inner.try_pop() {
+        Some(val) => {
+            *out = val;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Returns the approximate number of queued `f32` samples currently in the ring.
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer to `RingPeekF32_1024`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ringpeek_f32_1024_len(ptr: *const RingPeekF32_1024) -> usize {
+    let Some(ring) = (unsafe { ptr.as_ref() }) else {
+        return 0;
+    };
+    ring.inner.len()
+}

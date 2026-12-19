@@ -5,6 +5,9 @@ edition = "2024"
 description = "Zero-allocation, cache-line-aligned lock-free SPSC ring buffer and real-time audio/DSP telemetry CLI"
 license = "MIT OR Apache-2.0"
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [profile.release]
 opt-level = 3
 lto = "thin"
