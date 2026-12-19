@@ -1,0 +1,12 @@
+[package]
+name = "ringpeek"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-allocation, cache-line-aligned lock-free SPSC ring buffer and real-time audio/DSP telemetry CLI"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
