@@ -1,0 +1,69 @@
+name: CI (Rust 2024 + C23 + C++23 ABI)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests and release build
+        run: |
+          cargo test --release
+          cargo build --release
+          cargo run --release -- --synth
+
+      - name: Verify C23 staticlib ABI (gcc -std=c23)
+        run: |
+          cat << 'C_EOF' > /tmp/test_c23.c
+          #include "ringpeek.h"
+          #include <assert.h>
+          int main(void) {
+              RingPeekF32_1024 *rb = ringpeek_f32_1024_new();
+              assert(rb != nullptr);
+              assert(ringpeek_f32_1024_len(rb) == 0);
+              assert(ringpeek_f32_1024_push(rb, 0.75f));
+              assert(ringpeek_f32_1024_len(rb) == 1);
+              float out = 0.0f;
+              assert(ringpeek_f32_1024_pop(rb, &out));
+              assert(out == 0.75f);
+              ringpeek_f32_1024_free(rb);
+              return 0;
+          }
+          C_EOF
+          gcc -std=c23 -O2 -Wall -Wextra -Werror -Iinclude /tmp/test_c23.c -Ltarget/release -lringpeek -lm -lpthread -ldl -o /tmp/test_c23
+          /tmp/test_c23
+
+      - name: Verify C++23 RAII header (g++ -std=c++23)
+        run: |
+          cat << 'CPP_EOF' > /tmp/test_cpp23.cpp
+          #include "ringpeek.hpp"
+          #include <array>
+          #include <cassert>
+          #include <utility>
+          int main() {
+              ringpeek::RingBufferF32_1024 rb;
+              std::array<float, 4> in{0.25f, -0.50f, 0.75f, -1.0f};
+              assert(rb.push_span(in) == 4);
+              assert(rb.size() == 4);
+              auto moved = std::move(rb);
+              assert(rb.native_handle() == nullptr);
+              assert(moved.try_pop() == 0.25f);
+              std::array<float, 3> out{};
+              assert(moved.pop_span(out) == 3);
+              assert(out[0] == -0.50f && out[2] == -1.0f);
+              assert(moved.empty());
+              return 0;
+          }
+          CPP_EOF
+          g++ -std=c++23 -O2 -Wall -Wextra -Werror -Iinclude /tmp/test_cpp23.cpp -Ltarget/release -lringpeek -lm -lpthread -ldl -o /tmp/test_cpp23
+          /tmp/test_cpp23
